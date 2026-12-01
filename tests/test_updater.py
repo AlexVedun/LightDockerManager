@@ -1,8 +1,11 @@
+import base64
 import io
 import json
 import os
 import ssl
 import subprocess
+import sys
+from contextlib import nullcontext
 from pathlib import Path
 from types import SimpleNamespace
 
@@ -30,11 +33,13 @@ def test_select_asset_for_platform():
         {"name": "LightDockerManager-1.3.0-x86_64.AppImage", "browser_download_url": "https://example.com/a.AppImage", "size": 100},
         {"name": "LightDockerManager-1.3.0-arm64.dmg", "browser_download_url": "https://example.com/a.dmg", "size": 200},
         {"name": "LightDockerManager-1.3.0-x86_64.exe", "browser_download_url": "https://example.com/a.exe", "size": 300},
+        {"name": "LightDockerManager-1.3.0-x86_64.msi", "browser_download_url": "https://example.com/a.msi", "size": 300},
     ]
 
     assert updater.select_asset_for_platform(assets, "linux")["name"].endswith(".AppImage")
     assert updater.select_asset_for_platform(assets, "darwin")["name"].endswith(".dmg")
-    assert updater.select_asset_for_platform(assets, "win32")["name"].endswith(".exe")
+    assert updater.select_asset_for_platform(assets, "win32")["name"].endswith(".msi")
+    assert updater.select_asset_for_platform(assets[:-1], "win32") is None
     assert updater.select_asset_for_platform(assets, "freebsd") is None
 
 
@@ -234,8 +239,19 @@ def test_can_self_update_across_platforms(tmp_path, monkeypatch):
     assert updater.can_self_update(platform="darwin", frozen=True, executable_path=app_exe) is False
     monkeypatch.undo()
 
-    assert updater.can_self_update(platform="win32", frozen=True) is True
-    assert updater.can_self_update(platform="win32", frozen=False) is False
+
+def test_windows_self_update_requires_the_registered_executable(tmp_path, monkeypatch):
+    installed = tmp_path / "installed" / "LightDockerManager.exe"
+    portable = tmp_path / "portable" / "LightDockerManager.exe"
+    monkeypatch.setitem(sys.modules, "winreg", SimpleNamespace(
+        HKEY_CURRENT_USER=object(),
+        OpenKey=lambda *args: nullcontext(object()),
+        QueryValueEx=lambda *args: (str(installed), 1),
+    ))
+
+    assert updater.can_self_update(platform="win32", frozen=True, executable_path=installed)
+    assert not updater.can_self_update(platform="win32", frozen=True, executable_path=portable)
+    assert not updater.can_self_update(platform="win32", frozen=False, executable_path=installed)
 
 
 def test_apply_linux_appimage_update_replaces_and_relaunches(tmp_path, monkeypatch):
@@ -425,16 +441,23 @@ def test_macos_update_raises_before_quit_when_admin_elevation_cancelled(tmp_path
     assert (app_bundle / "version.txt").read_text(encoding="utf-8") == "old-version"
 
 
-def test_apply_windows_exe_update_restarts_with_fresh_runtime(tmp_path, monkeypatch):
+def test_apply_windows_msi_update_hands_off_to_installer(tmp_path, monkeypatch):
     exe_file = tmp_path / "LightDockerManager %.exe"
     exe_file.write_bytes(b"old-exe")
-    downloaded = tmp_path / "downloaded.exe"
-    downloaded.write_bytes(b"new-exe")
+    downloaded = tmp_path / "downloaded.msi"
+    downloaded.write_bytes(b"installer")
     previous_runtime = tmp_path / "_MEI123"
+    resources = previous_runtime / "packaging"
+    resources.mkdir(parents=True)
+    script = Path(updater.__file__).parent / "packaging" / "apply_windows_update.ps1"
+    (resources / script.name).write_bytes(script.read_bytes())
     system_path = os.defpath
     original_path = str(previous_runtime) + os.pathsep + system_path
     monkeypatch.setattr(updater.sys, "_MEIPASS", str(previous_runtime), raising=False)
-    monkeypatch.setattr(updater.tempfile, "gettempdir", lambda: str(tmp_path))
+    monkeypatch.setattr(updater, "is_windows_installed_copy", lambda path: path == exe_file.resolve())
+    monkeypatch.setattr(updater.os, "getppid", lambda: 4241)
+    monkeypatch.setenv("SystemRoot", str(tmp_path / "Windows"))
+    monkeypatch.setenv("_PYI_APPLICATION_HOME_DIR", str(previous_runtime))
     monkeypatch.setenv("QT_PLUGIN_PATH", str(previous_runtime / "PySide6" / "plugins"))
     monkeypatch.setenv("QML2_IMPORT_PATH", str(previous_runtime / "PySide6" / "qml"))
     monkeypatch.setenv("PATH", original_path)
@@ -442,28 +465,31 @@ def test_apply_windows_exe_update_restarts_with_fresh_runtime(tmp_path, monkeypa
     launched = []
     monkeypatch.setattr(updater.subprocess, "Popen", lambda args, **kwargs: launched.append((args, kwargs)))
 
-    updater.apply_windows_exe_update(downloaded, executable_path=exe_file, current_pid=4242)
+    updater.apply_windows_msi_update(downloaded, executable_path=exe_file, current_pid=4242)
 
-    staged = exe_file.with_suffix(".new.exe")
-    assert staged.read_bytes() == b"new-exe"
     assert exe_file.read_bytes() == b"old-exe"
+    assert downloaded.read_bytes() == b"installer"
     (args, kwargs), = launched
-    script = tmp_path / "ldm_update_4242.cmd"
-    assert args == ["cmd.exe", "/d", "/v:off", "/c", str(script)]
+    assert Path(args[0]).name == "powershell.exe"
+    assert args[1:4] == ["-NoProfile", "-NonInteractive", "-EncodedCommand"]
+    assert base64.b64decode(args[4]).decode("utf-16-le") == script.read_text(encoding="utf-8")
     env = kwargs["env"]
     assert env["PYINSTALLER_RESET_ENVIRONMENT"] == "1"
     assert env["LDM_UPDATE_TARGET"] == str(exe_file.resolve())
-    assert env["LDM_UPDATE_STAGED"] == str(staged.resolve())
+    assert env["LDM_UPDATE_INSTALLER"] == str(downloaded.resolve())
+    assert env["LDM_UPDATE_PID"] == "4242"
+    assert env["LDM_UPDATE_BOOTLOADER_PID"] == "4241"
     assert env["PATH"] == system_path
     assert "QT_PLUGIN_PATH" not in env
     assert "QML2_IMPORT_PATH" not in env
     assert os.environ["PATH"] == original_path
 
-    batch = script.read_bytes()
-    assert b"\r\r\n" not in batch
-    assert b'for /L %%i in (1,1,15)' in batch
-    assert b"if not errorlevel 1 goto restart\r\n" in batch
-    assert b'goto cleanup\r\n:restart\r\nstart "" "%LDM_UPDATE_TARGET%"' in batch
+
+def test_windows_update_rejects_legacy_executable_before_download():
+    release = {"asset": {"name": "LightDockerManager.exe", "url": "https://example.com/app.exe"}}
+
+    with pytest.raises(RuntimeError, match="not an MSI installer"):
+        updater.download_and_install_update(release, platform="win32")
 
 
 def test_update_dialog_hides_self_update_button_when_not_supported(monkeypatch):

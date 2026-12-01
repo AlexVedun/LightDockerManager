@@ -1,3 +1,4 @@
+import base64
 import json
 import os
 import shutil
@@ -55,7 +56,7 @@ def expected_asset_suffix(platform=None):
     if platform == "darwin":
         return ".dmg"
     if platform in ("win32", "cygwin"):
-        return ".exe"
+        return ".msi"
     return None
 
 
@@ -170,7 +171,7 @@ def can_self_update(platform=None, env=None, frozen=None, executable_path=None):
         app_bundle = resolve_macos_app_bundle(executable_path)
         return app_bundle is not None and _is_macos_bundle_updatable(app_bundle)
     if platform in ("win32", "cygwin"):
-        return bool(frozen)
+        return bool(frozen) and is_windows_installed_copy(executable_path)
     return False
 
 
@@ -187,40 +188,37 @@ def apply_linux_appimage_update(downloaded_file, appimage_path=None):
     subprocess.Popen([str(target)], close_fds=True, start_new_session=True)
 
 
-def apply_windows_exe_update(downloaded_file, executable_path=None, current_pid=None):
+def is_windows_installed_copy(executable_path=None):
+    # The MSI writes this value for the current user. Portable copies cannot
+    # update in place through Windows Installer.
+    try:
+        import winreg
+
+        with winreg.OpenKey(winreg.HKEY_CURRENT_USER, r"Software\AlexVedun\LightDockerManager") as key:
+            installed_path, _ = winreg.QueryValueEx(key, "ExecutablePath")
+        return Path(installed_path).resolve() == Path(executable_path or sys.executable).resolve()
+    except (ImportError, OSError, TypeError, ValueError):
+        return False
+
+
+def apply_windows_msi_update(downloaded_file, executable_path=None, current_pid=None):
     target = Path(executable_path or sys.executable).resolve()
-    pid = current_pid or os.getpid()
-    staged = target.with_name(f"{target.stem}.new{target.suffix}")
-    shutil.move(str(downloaded_file), str(staged))
+    if not is_windows_installed_copy(target):
+        raise RuntimeError("Install LightDockerManager using the MSI before enabling automatic updates.")
 
-    script_file = Path(tempfile.gettempdir()) / f"ldm_update_{pid}.cmd"
-    script_content = (
-        "@echo off\r\n"
-        ":waitloop\r\n"
-        f'tasklist /FI "PID eq {pid}" 2>NUL | find /I "{pid}" >NUL\r\n'
-        "if not errorlevel 1 (\r\n"
-        "    ping -n 2 127.0.0.1 >NUL\r\n"
-        "    goto waitloop\r\n"
-        ")\r\n"
-        "for /L %%i in (1,1,15) do (\r\n"
-        '    move /Y "%LDM_UPDATE_STAGED%" "%LDM_UPDATE_TARGET%" >NUL 2>&1\r\n'
-        "    if not errorlevel 1 goto restart\r\n"
-        "    ping -n 2 127.0.0.1 >NUL\r\n"
-        ")\r\n"
-        "goto cleanup\r\n"
-        ":restart\r\n"
-        'start "" "%LDM_UPDATE_TARGET%"\r\n'
-        ":cleanup\r\n"
-        'del "%~f0"\r\n'
-    )
-    script_file.write_bytes(script_content.encode("ascii"))
-
-    # The restarted onefile app must unpack its own runtime before loading Qt.
+    installer = Path(downloaded_file).resolve()
+    resources = Path(getattr(sys, "_MEIPASS", Path(__file__).resolve().parent))
+    script = (resources / "packaging" / "apply_windows_update.ps1").read_text(encoding="utf-8")
+    command = base64.b64encode(script.encode("utf-16-le")).decode("ascii")
     env = {
         **os.environ,
         "PYINSTALLER_RESET_ENVIRONMENT": "1",
-        "LDM_UPDATE_STAGED": str(staged),
+        "LDM_UPDATE_INSTALLER": str(installer),
         "LDM_UPDATE_TARGET": str(target),
+        "LDM_UPDATE_PID": str(current_pid or os.getpid()),
+        "LDM_UPDATE_BOOTLOADER_PID": (
+            str(os.getppid()) if os.environ.get("_PYI_APPLICATION_HOME_DIR") else "0"
+        ),
     }
     unpack_dir = getattr(sys, "_MEIPASS", None)
     if unpack_dir:
@@ -233,11 +231,12 @@ def apply_windows_exe_update(downloaded_file, executable_path=None, current_pid=
                 if os.path.normcase(os.path.normpath(entry)) != unpack_dir
             )
 
-    creationflags = getattr(subprocess, "CREATE_NO_WINDOW", 0)
+    powershell = Path(env["SystemRoot"]) / "System32" / "WindowsPowerShell" / "v1.0" / "powershell.exe"
     subprocess.Popen(
-        ["cmd.exe", "/d", "/v:off", "/c", str(script_file)],
-        creationflags=creationflags,
+        [str(powershell), "-NoProfile", "-NonInteractive", "-EncodedCommand", command],
+        creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0),
         close_fds=True,
+        cwd=installer.parent,
         env=env,
     )
 
@@ -354,6 +353,8 @@ def download_and_install_update(release_info, progress=None, platform=None):
         raise RuntimeError("No compatible installer asset found for this platform.")
 
     suffix = Path(asset["name"]).suffix
+    if platform in ("win32", "cygwin") and suffix.lower() != ".msi":
+        raise RuntimeError("The Windows update is not an MSI installer.")
     fd, temp_path = tempfile.mkstemp(prefix="ldm_update_", suffix=suffix)
     os.close(fd)
     downloaded = Path(temp_path)
@@ -369,7 +370,7 @@ def download_and_install_update(release_info, progress=None, platform=None):
         elif platform == "darwin":
             apply_macos_dmg_update(downloaded)
         elif platform in ("win32", "cygwin"):
-            apply_windows_exe_update(downloaded)
+            apply_windows_msi_update(downloaded)
         else:
             raise RuntimeError(f"Unsupported platform: {platform}")
     except Exception:

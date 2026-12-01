@@ -1,0 +1,39 @@
+<?xml version="1.0" encoding="utf-8"?>
+<Wix xmlns="http://wixtoolset.org/schemas/v4/wxs">
+  <Package Name="LightDockerManager"
+           Manufacturer="AlexVedun"
+           Version="$(var.ProductVersion)"
+           UpgradeCode="29AC27D7-4757-4CDD-AD54-26F9218B0137"
+           Scope="perUser">
+    <MediaTemplate EmbedCab="yes" />
+    <MajorUpgrade Schedule="afterInstallInitialize"
+                  DowngradeErrorMessage="A newer version of LightDockerManager is already installed." />
+    <Icon Id="AppIcon" SourceFile="$(var.AppIcon)" />
+    <Property Id="ARPPRODUCTICON" Value="AppIcon" />
+
+    <StandardDirectory Id="LocalAppDataFolder">
+      <Directory Id="INSTALLFOLDER" Name="LightDockerManager">
+        <Component Id="Application" Guid="CFF47C61-3478-4C0C-B82C-7245F887047B">
+          <File Id="AppExe" Name="LightDockerManager.exe" Source="$(var.AppExe)" />
+          <RegistryValue Root="HKCU" Key="Software\AlexVedun\LightDockerManager"
+                         Name="ExecutablePath" Type="string" Value="[#AppExe]" KeyPath="yes" />
+          <RemoveFolder Id="RemoveInstallFolder" On="uninstall" />
+        </Component>
+      </Directory>
+    </StandardDirectory>
+
+    <StandardDirectory Id="ProgramMenuFolder">
+      <Component Id="StartMenuShortcut" Guid="B291F950-97DE-44A6-9C89-5E2735A2BC52">
+        <Shortcut Id="AppShortcut" Name="LightDockerManager" Target="[#AppExe]"
+                  WorkingDirectory="INSTALLFOLDER" />
+        <RegistryValue Root="HKCU" Key="Software\AlexVedun\LightDockerManager"
+                       Name="StartMenuShortcut" Type="integer" Value="1" KeyPath="yes" />
+      </Component>
+    </StandardDirectory>
+
+    <Feature Id="Main">
+      <ComponentRef Id="Application" />
+      <ComponentRef Id="StartMenuShortcut" />
+    </Feature>
+  </Package>
+</Wix>

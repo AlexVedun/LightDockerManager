@@ -64,8 +64,15 @@ Building the DMG locally requires Xcode 26.5 or newer to compile the adaptive
 Dock icon for macOS Tahoe. The bundle also includes an ICNS icon for older
 macOS versions.
 
+Building the Windows MSI locally requires WiX Toolset 6 on PATH
+(`dotnet tool install --global wix --version 6.0.2`). The installer adds a
+Start menu shortcut for the current user. If you use the portable EXE from an
+older release, install the MSI once and start the app from that shortcut.
+Your settings carry over. Subsequent updates install the new MSI and restart
+the app automatically.
+
 Pushing a version tag (for example, `1.2.3`) runs tests and builds Linux
-AppImage, Windows EXE, and macOS Apple Silicon DMG files. If all builds pass,
+AppImage, Windows MSI, and macOS Apple Silicon DMG files. If all builds pass,
 the workflow publishes a GitHub Release named after the tag, with automatically
 generated release notes and all three packages attached. The same workflow can
 be started manually from the Actions tab to test all builds without creating a

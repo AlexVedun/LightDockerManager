@@ -90,9 +90,11 @@ jobs:
           if-no-files-found: error
 
   windows:
-    name: Windows EXE
+    name: Windows MSI
     needs: test
     runs-on: windows-2022
+    env:
+      DOTNET_ROLL_FORWARD: Major
     steps:
       - name: Check out source
         uses: actions/checkout@v7
@@ -106,17 +108,55 @@ jobs:
       - name: Install dependencies
         run: python -m pip install -r requirements-build.txt
 
-      - name: Build EXE
+      - name: Install WiX Toolset
+        shell: pwsh
+        run: |
+          $ToolDir = Join-Path $env:RUNNER_TEMP "wix"
+          dotnet tool install wix --version 6.0.2 --tool-path $ToolDir
+          if ($LASTEXITCODE -ne 0) { throw "WiX installation failed." }
+          Add-Content -Path $env:GITHUB_PATH -Value $ToolDir
+
+      - name: Build MSI
         env:
           VERSION: ${{ env.RELEASE_VERSION }}
         shell: pwsh
         run: ./packaging/build_windows.ps1
 
-      - name: Store EXE as workflow artifact
+      - name: Test MSI install, upgrade and uninstall
+        shell: pwsh
+        run: |
+          $Msi = (Get-ChildItem -Path distribution -Filter "LightDockerManager-*-x86_64.msi").FullName
+          $App = Join-Path $env:LOCALAPPDATA "LightDockerManager\LightDockerManager.exe"
+          $Key = "HKCU:\Software\AlexVedun\LightDockerManager"
+          $PreviousMsi = Join-Path $env:RUNNER_TEMP "previous.msi"
+          $PreviousExe = (Get-Command python -CommandType Application).Source
+          wix build packaging/windows_installer.wxs -arch x64 -d ProductVersion=0.0.1 `
+            -d "AppExe=$PreviousExe" -d AppIcon=packaging/icon.ico -out $PreviousMsi
+          if ($LASTEXITCODE -ne 0) { throw "Could not build the previous-version fixture." }
+          $Install = Start-Process msiexec.exe -ArgumentList "/i `"$PreviousMsi`" /quiet /norestart" -Wait -PassThru
+          if ($Install.ExitCode -ne 0) { throw "MSI install failed: $($Install.ExitCode)" }
+          $InstalledMsi = $PreviousMsi
+          try {
+            $Upgrade = Start-Process msiexec.exe -ArgumentList "/i `"$Msi`" /quiet /norestart" -Wait -PassThru
+            if ($Upgrade.ExitCode -ne 0) { throw "MSI upgrade failed: $($Upgrade.ExitCode)" }
+            $InstalledMsi = $Msi
+            if ((Get-ItemPropertyValue $Key ExecutablePath) -ne $App) {
+              throw "The MSI registered an unexpected application path."
+            }
+            if ((Get-FileHash $App).Hash -eq (Get-FileHash $PreviousExe).Hash) {
+              throw "The MSI upgrade left the previous executable in place."
+            }
+          } finally {
+            $Remove = Start-Process msiexec.exe -ArgumentList "/x `"$InstalledMsi`" /quiet /norestart" -Wait -PassThru
+            if ($Remove.ExitCode -ne 0) { throw "MSI uninstall failed: $($Remove.ExitCode)" }
+          }
+          if (Test-Path -LiteralPath $App) { throw "Uninstall left the application installed." }
+
+      - name: Store MSI as workflow artifact
         uses: actions/upload-artifact@v7
         with:
-          name: windows-exe
-          path: distribution/*.exe
+          name: windows-msi
+          path: distribution/LightDockerManager-*-x86_64.msi
           if-no-files-found: error
 
   macos:
@@ -164,10 +204,10 @@ jobs:
           name: linux-appimage
           path: distribution
 
-      - name: Download EXE
+      - name: Download MSI
         uses: actions/download-artifact@v8
         with:
-          name: windows-exe
+          name: windows-msi
           path: distribution
 
       - name: Download DMG
@@ -183,5 +223,5 @@ jobs:
           RELEASE_TAG: ${{ github.ref_name }}
         run: |
           gh release create "$RELEASE_TAG" \
-            distribution/*.AppImage distribution/*.exe distribution/*.dmg \
+            distribution/*.AppImage distribution/*.msi distribution/*.dmg \
             --title "$RELEASE_TAG" --generate-notes --verify-tag
